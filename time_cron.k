@@ -1,7 +1,7 @@
 namespace time_cron;
 import std;
 import .internal.time_civil;
-fn cron_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid expression"; } if rc == 2 { return "outside years 1-9999"; } return "no occurrence"; }
+fn cron_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid expression"; } if rc == 2 { return "outside years 1-9999"; } if rc == 3 { return "no occurrence"; } if rc == 4 { return "invalid schedule state"; } if rc == 5 { return "not due"; } if rc == 6 { return "skipped while busy"; } if rc == 7 { return "stale completion"; } return "unknown"; }
 fn number(s: const u8[:], p: i64&) -> i64 {
     if p < 0 { return -1; } let start = p; var value = 0;
     while p < s.len && ascii::is_digit(s[p]) { value = value * 10 + (s[p] - 48); if value > 60 { return -1; } p += 1; }
@@ -50,4 +50,45 @@ fn next_run(expr: const u8[:], after: i64, result: i64&) -> i64 {
         day += 1;
     }
     return 3;
+}
+
+// A single event loop owns the schedule. Workers return their due second to finish.
+struct Schedule {
+    spec:      u8[..512] = "",
+    due:       i64       = 0,
+    busy:      bool      = false,
+    active:    i64       = 0,
+    exhausted: bool      = false,
+}
+fn start(job: Schedule&, expr: const u8[:], now: i64) -> i64 {
+    if job.spec.len != 0 { return 4; }
+    if expr.len > 512 { return 1; }
+    var due = 0;
+    let rc = next_run(expr, now, due);
+    if rc != 0 { return rc; }
+    job.spec.append(expr);
+    job.due = due;
+    return 0;
+}
+// A delayed wake consumes missed slots once. Never queue another run while busy.
+fn tick(job: Schedule&, now: i64, ticket: i64&) -> i64 {
+    if job.spec.len == 0 { return 4; }
+    if now < -62135596800 || now > 253402300799 { return 2; }
+    if job.exhausted || now < job.due { return 5; }
+    var next = 0;
+    let rc = next_run(job.spec, now, next);
+    if rc != 0 && rc != 3 { return rc; }
+    let due = job.due;
+    job.exhausted = rc == 3;
+    job.due = next;
+    if job.busy { return 6; }
+    ticket = due;
+    job.busy = true;
+    job.active = due;
+    return 0;
+}
+fn finish(job: Schedule&, ticket: i64) -> i64 {
+    if !job.busy || ticket != job.active { return 7; }
+    job.busy = false;
+    return 0;
 }
